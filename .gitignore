@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+# Anchored to repo root: these are the CACHE_DIR/YT_COOKIES_PATH runtime dirs from .env.example,
+# not a pattern for any directory of that name (a bare `cache/` also matched src/cache/, our source dir).
+/cache/
+/cookies/
+/giong/

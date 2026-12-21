@@ -1,0 +1,103 @@
+services:
+  dub-worker:
+    build: .
+    # Fixed name so day-to-day commands need no compose interpolation (and thus no secrets):
+    #   docker logs -f dub-worker   ·   docker stop dub-worker   ·   docker start dub-worker
+    container_name: dub-worker
+    env_file: .env
+    # .env stays host-oriented (defaults from .env.example use ./cache, ./cookies/... which are
+    # meant for native `npm start`); inside the container the mounted volumes below live at
+    # /app/cache and /app/cookies, so these overrides point CACHE_DIR/YT_COOKIES_PATH there
+    # regardless of what .env says.
+    environment:
+      CACHE_DIR: /app/cache
+      YT_COOKIES_PATH: /app/cookies/youtube.txt
+      # Same host-vs-container split for the sidecar URL, the voice store and the clone page. The page accepts a
+      # Host header of 127.0.0.1:<CLONE_PORT> only, so the port must be identical on both sides of
+      # the `ports:` mapping below.
+      LOCAL_TTS_URL: http://vieneu:8000
+      GIONG_DIR: /app/giong
+      CLONE_PORT: 8790
+      # Inside the container the page must listen on all interfaces to be reachable through the publish.
+      CLONE_HOST: 0.0.0.0
+      # Bearer token the vieneu sidecar checks: set VIENEU_API_KEY once in .env and both services read it.
+      LOCAL_TTS_KEY: ${VIENEU_API_KEY:-}
+      # NOTION_KEY and the provider keys come straight from .env through env_file above; the worker
+      # refuses to start when a required one is missing.
+    volumes:
+      - ./cache:/app/cache
+      - ./cookies:/app/cookies:ro
+      # Local voice list + enrolment clips; survives rebuilds and is what re-enrols a restarted vieneu.
+      - ./giong:/app/giong
+    # Clone page: loopback only, never published on the LAN (it can create and delete voices).
+    ports:
+      - "127.0.0.1:8790:8790"
+    # No depends_on vieneu: without an NVIDIA driver vieneu cannot start, and a dependency would make
+    # `docker compose up` fail and leave a recreated worker not running. The worker polls vieneu's
+    # /health itself; until it answers, local voices fail with a clear line and other providers work.
+    # node as PID 1 does not reap orphans: a yt-dlp killed at its timeout can leave its JS-runtime
+    # child (node) as a zombie. tini as PID 1 reaps them and forwards SIGTERM properly.
+    init: true
+    # The loop only checks the stop flag between tasks. 60 s covers the tail of a task (last
+    # upload + /xong); a long TTS/ffmpeg phase still gets SIGKILLed and falls back to the server's
+    # 30/90-min TTL sweep — compose's default 10 s would kill even the tail.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # Local Vietnamese TTS (VieNeu-TTS, OpenAI-compatible /v1/audio/speech). Reachable only from the
+  # compose network as http://vieneu:8000 — no `ports:`. Needs an NVIDIA GPU + container toolkit.
+  # The first build compiles the GPU image and the first start downloads the model into vieneu_hf.
+  vieneu:
+    # Built from docker/vieneu/Dockerfile.gpu, our copy of upstream's with uid 1000 freed for the app
+    # user. The context holds only that file (so node_modules/ and cache/ are not uploaded); the
+    # upstream source at the pinned tag comes in as the `vieneu` additional context.
+    build:
+      context: ./docker/vieneu
+      dockerfile: Dockerfile.gpu
+      target: prod
+      additional_contexts:
+        vieneu: "https://github.com/pnnbao97/VieNeu-TTS.git#v3.8.3"
+    # Fixed name so `docker logs vieneu` needs no compose interpolation.
+    container_name: vieneu
+    command: ["python", "-m", "apps.openai_speech"]
+    # The model cache must be writable by the image's non-root user (uid 1000) before it starts.
+    depends_on:
+      vieneu-hf-init:
+        condition: service_completed_successfully
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8000
+      VIENEU_MAX_STREAMS: 4
+      VIENEU_WATERMARK: 0
+      VIENEU_API_KEY: ${VIENEU_API_KEY:-}
+      HF_HOME: /home/app/.cache/huggingface
+      PYTHONUNBUFFERED: 1
+    volumes:
+      - vieneu_hf:/home/app/.cache/huggingface
+    # Copied from VieNeu's docker/docker-compose.yml (api-gpu); start_period covers the model download.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # A new named volume mounted where the image has no directory comes up root:root, so the
+  # non-root vieneu would hit Permission denied downloading the model. This one-shot fixes the owner.
+  vieneu-hf-init:
+    image: busybox:latest
+    command: ["chown", "-R", "1000:1000", "/hf"]
+    volumes:
+      - vieneu_hf:/hf
+    restart: "no"
+
+volumes:
+  vieneu_hf:

@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giọng lồng tiếng local</title>
+<style>
+  :root { color-scheme: light dark; --vien: #8884; --nhan: #3b6fd4; --loi: #c0392b; --ok: #1e8449; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 20px; } h2 { font-size: 16px; margin-top: 32px; }
+  fieldset { border: 1px solid var(--vien); border-radius: 8px; padding: 12px 16px; }
+  label { display: block; margin: 8px 0 2px; font-size: 13px; }
+  input[type=text], input[type=file], textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; font: inherit; }
+  input[type=checkbox] { margin-right: 6px; }
+  button { font: inherit; padding: 5px 12px; cursor: pointer; }
+  #trangThai { padding: 8px 12px; border-radius: 8px; border: 1px solid var(--vien); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  #trangThai.ok { border-color: var(--ok); } #trangThai.loi { border-color: var(--loi); }
+  #thongBao { min-height: 1.5em; margin: 8px 0; } #thongBao.loi { color: var(--loi); }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { border: 1px solid var(--vien); border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+  li.an { opacity: .6; }
+  .hang { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ten { font-weight: 600; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .moTa { font-size: 13px; opacity: .75; margin: 4px 0 0; overflow-wrap: anywhere; }
+  .nhan { font-size: 11px; border: 1px solid var(--vien); border-radius: 99px; padding: 0 8px; }
+  .thu { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .thu input { flex: 1 1 240px; width: auto; }
+  .thu audio { height: 32px; max-width: 100%; }
+</style>
+</head>
+<body>
+<h1>Giọng lồng tiếng local</h1>
+<p id="trangThai" role="status"><span id="chuTrangThai">Đang tải…</span> <button id="nutDongBo" type="button">Đồng bộ lại</button></p>
+<p id="thongBao" role="alert"></p>
+
+<h2>Thêm giọng từ clip</h2>
+<form id="bieuMau">
+  <fieldset>
+    <label for="ten">Tên giọng (1–64 ký tự)</label>
+    <input id="ten" name="ten" type="text" maxlength="64" required>
+    <label for="moTa">Mô tả (tối đa 200 ký tự)</label>
+    <input id="moTa" name="moTa" type="text" maxlength="200">
+    <label for="tep">Clip giọng mẫu (3–8 giây, tối đa 20 MB; wav, mp3, flac, ogg, m4a)</label>
+    <input id="tep" name="file" type="file" accept=".wav,.mp3,.flac,.ogg,.m4a,audio/*" required>
+    <label><input id="denoise" name="denoise" type="checkbox" checked>Khử ồn clip trước khi nạp</label>
+    <p><button id="nutTai" type="submit">Lưu giọng</button></p>
+  </fieldset>
+</form>
+
+<h2>Danh sách giọng</h2>
+<ul id="danhSach"></ul>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let giong = [];
+
+function thongBao(chu, loi) {
+  const o = $('thongBao');
+  o.textContent = chu || '';
+  o.className = loi ? 'loi' : '';
+}
+
+function veTrangThai(d) {
+  const o = $('trangThai');
+  if (!d || !d.luc) {
+    o.className = '';
+    $('chuTrangThai').textContent = 'Chưa đẩy danh sách lên NotionRay lần nào.';
+    return;
+  }
+  o.className = d.ok ? 'ok' : 'loi';
+  const luc = new Date(d.luc).toLocaleString('vi-VN');
+  $('chuTrangThai').textContent = d.ok
+    ? 'Lần đẩy cuối lên NotionRay: thành công (' + luc + ')'
+    : 'Lần đẩy cuối lên NotionRay: lỗi (' + luc + ') — ' + (d.loi || '');
+}
+
+async function goi(duong, tuyChon) {
+  const res = await fetch(duong, tuyChon);
+  const loaiNd = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    let chu = 'Lỗi ' + res.status;
+    if (loaiNd.includes('json')) { try { chu = (await res.json()).loi || chu; } catch (e) { /* giữ chữ mặc định */ } }
+    throw new Error(chu);
+  }
+  return res;
+}
+
+async function goiJson(duong, method, than) {
+  const res = await goi(duong, { method, headers: { 'content-type': 'application/json' }, body: than === undefined ? undefined : JSON.stringify(than) });
+  return res.json();
+}
+
+async function tai() {
+  const d = await (await goi('/api/giong')).json();
+  giong = d.giong;
+  veTrangThai(d.dayCuoi);
+  ve();
+  if (d.hong) thongBao(d.hong + ' — giọng local đang tắt, không thêm/sửa/xoá được.', true);
+}
+
+function nut(chu, khiBam, tat) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = chu;
+  if (tat) b.disabled = true;
+  b.addEventListener('click', khiBam);
+  return b;
+}
+
+async function lam(viec) {
+  thongBao('');
+  try {
+    const kq = await viec();
+    if (kq && kq.dayCuoi) veTrangThai(kq.dayCuoi);
+    await tai();
+    return kq;
+  } catch (err) {
+    thongBao(err.message, true);
+    return null;
+  }
+}
+
+function doiViTri(i, huong) {
+  const ids = giong.map((g) => g.id);
+  const j = i + huong;
+  if (j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  return lam(() => goiJson('/api/thu-tu', 'PUT', { ids }));
+}
+
+function veMotGiong(g, i) {
+  const li = document.createElement('li');
+  if (!g.hien) li.className = 'an';
+  const hang = document.createElement('div');
+  hang.className = 'hang';
+  const ten = document.createElement('span');
+  ten.className = 'ten';
+  ten.textContent = g.ten;
+  const nhan = document.createElement('span');
+  nhan.className = 'nhan';
+  nhan.textContent = g.nguon === 'clone' ? 'Clone' : 'Có sẵn';
+  hang.append(ten, nhan);
+  hang.append(
+    nut('Đổi tên', () => {
+      const moi = prompt('Tên mới (1–64 ký tự)', g.ten);
+      if (moi !== null) lam(() => goiJson('/api/giong/' + encodeURIComponent(g.id), 'PATCH', { ten: moi }));
+    }),
+    nut(g.hien ? 'Ẩn' : 'Hiện', () => lam(() => goiJson('/api/giong/' + encodeURIComponent(g.id), 'PATCH', { hien: !g.hien }))),
+    nut('↑', () => doiViTri(i, -1), i === 0),
+    nut('↓', () => doiViTri(i, 1), i === giong.length - 1),
+  );
+  // Giọng có sẵn không xoá: kho sẽ nạp lại ở lần khởi động sau, nên ẩn mới là thao tác đúng.
+  if (g.nguon === 'clone') {
+    hang.append(nut('Xoá', () => {
+      if (confirm('Xoá giọng "' + g.ten + '"? Không hoàn tác được.')) lam(() => goiJson('/api/giong/' + encodeURIComponent(g.id), 'DELETE'));
+    }));
+  }
+  li.append(hang);
+  if (g.moTa) {
+    const p = document.createElement('p');
+    p.className = 'moTa';
+    p.textContent = g.moTa;
+    li.append(p);
+  }
+  const thu = document.createElement('div');
+  thu.className = 'thu';
+  const cau = document.createElement('input');
+  cau.type = 'text';
+  cau.maxLength = 300;
+  cau.value = 'Xin chào, đây là giọng đọc thử.';
+  cau.setAttribute('aria-label', 'Câu nghe thử');
+  const phat = document.createElement('audio');
+  phat.controls = true;
+  const bam = nut('Nghe thử', async () => {
+    thongBao('');
+    bam.disabled = true;
+    try {
+      const res = await goi('/api/thu', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: g.id, text: cau.value }) });
+      const url = URL.createObjectURL(await res.blob());
+      if (phat.dataset.url) URL.revokeObjectURL(phat.dataset.url);
+      phat.dataset.url = url;
+      phat.src = url;
+      await phat.play().catch(() => undefined);
+    } catch (err) {
+      thongBao(err.message, true);
+    } finally {
+      bam.disabled = false;
+    }
+  });
+  thu.append(cau, bam, phat);
+  li.append(thu);
+  return li;
+}
+
+function ve() {
+  const ul = $('danhSach');
+  ul.replaceChildren();
+  if (giong.length === 0) {
+    const li = document.createElement('li');
+    li.textContent = 'Chưa có giọng nào. Thêm một clip ở trên, hoặc chờ VieNeu sẵn sàng để lấy giọng có sẵn.';
+    ul.append(li);
+    return;
+  }
+  giong.forEach((g, i) => ul.append(veMotGiong(g, i)));
+}
+
+$('bieuMau').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = new FormData();
+  form.append('ten', $('ten').value);
+  form.append('moTa', $('moTa').value);
+  form.append('denoise', $('denoise').checked ? 'true' : 'false');
+  form.append('file', $('tep').files[0]);
+  $('nutTai').disabled = true;
+  thongBao('Đang nạp giọng vào VieNeu…');
+  const kq = await lam(async () => (await goi('/api/giong', { method: 'POST', body: form })).json());
+  $('nutTai').disabled = false;
+  if (kq) { $('bieuMau').reset(); thongBao('Đã lưu giọng.'); }
+});
+
+$('nutDongBo').addEventListener('click', () => lam(async () => (await goi('/api/dong-bo', { method: 'POST' })).json()));
+
+tai().catch((err) => thongBao(err.message, true));
+</script>
+</body>
+</html>

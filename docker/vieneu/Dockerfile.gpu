@@ -1,0 +1,71 @@
+# Copy of upstream VieNeu-TTS v3.8.3 docker/Dockerfile.gpu plus three fixes: the userdel below,
+# the ~/.cache ownership and the MOSS codec revision pin in the prod stage.
+# Upstream's useradd fails on this base image; re-sync this file when bumping the tag in compose.yml.
+# Source files come from the pinned upstream tree via the `vieneu` additional build context.
+# VieNeu-TTS Web UI — GPU image (v3 Turbo on CUDA, v3 Nano on CPU).
+# Only the v3 stack is installed: the torch-free core + torch/transformers for the
+# PyTorch backend. Legacy v1/v2 backends (lmdeploy, llama-cpp, neucodec) are NOT included.
+#
+#   docker build -t vieneu-tts:gpu -f docker/Dockerfile.gpu .
+#   docker run --gpus all -p 7860:7860 -v hf_cache:/home/app/.cache/huggingface vieneu-tts:gpu
+FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    UV_PROJECT_ENVIRONMENT="/opt/venv" \
+    UV_LINK_MODE=copy \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/workspace/src:/workspace" \
+    HF_HOME=/home/app/.cache/huggingface \
+    GRADIO_SERVER_NAME=0.0.0.0 \
+    GRADIO_SERVER_PORT=7860 \
+    GRADIO_SHARE=0
+
+# Python 3.12 + certificates only (no espeak, no compilers: every dependency ships wheels).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    software-properties-common ca-certificates \
+    && add-apt-repository ppa:deadsnakes/ppa \
+    && apt-get update && apt-get install -y --no-install-recommends python3.12 \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.12 1
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# The base image ships user `ubuntu` with uid 1000, which useradd rejects; vieneu-hf-init in
+# compose.yml chowns the HF volume to 1000, so the app user must own that uid.
+RUN userdel --remove ubuntu 2>/dev/null || true
+RUN useradd --create-home --uid 1000 app && mkdir -p /workspace /opt/venv && chown -R app:app /workspace /opt/venv
+WORKDIR /workspace
+
+# Dependencies only, wheels only (no setup.py execution), no project build: the app
+# runs straight from the source tree via PYTHONPATH.
+COPY --from=vieneu --chown=app:app pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --extra cuda --no-install-project --no-build
+
+# --- Stage: dev (source is bind-mounted by docker-compose) ---
+FROM base AS dev
+USER app
+CMD ["/bin/bash"]
+
+# --- Stage: prod ---
+FROM base AS prod
+COPY --from=vieneu --chown=app:app src/ src/
+COPY --from=vieneu --chown=app:app apps/ apps/
+COPY --from=vieneu --chown=app:app config.yaml ./
+COPY --from=vieneu --chown=app:app examples/audio_ref/ examples/audio_ref/
+# Voice enrolment writes the trimmed clip to ~/.cache/vieneu/tmp. Without this, Docker creates
+# ~/.cache as root when it mounts the HF volume below it, and every clone fails with Errno 13.
+RUN mkdir -p /home/app/.cache && chown app:app /home/app/.cache
+# The codec is loaded with trust_remote_code and no revision, so a push to its HF repo would run
+# unreviewed code on the next start. `revision` pins both the weights and the remote code; bump it
+# deliberately after reading the diff. The grep fails the build if upstream renames the call.
+# Only the codec is pinned: the backbone tokenizer (pnnbao-ump/VieNeu-TTS-v3-Turbo) also passes
+# trust_remote_code but ships no auto_map today, and pinning it alone would desync it from the
+# backbone weights, which load from that repo's main.
+ARG MOSS_REVISION=6aa02b01e445cc585582cf0ba480bc3ea6c8dd68
+RUN sed -i "s|AutoModel.from_pretrained(moss_tokenizer_path, trust_remote_code=True)|AutoModel.from_pretrained(moss_tokenizer_path, trust_remote_code=True, revision=\"${MOSS_REVISION}\")|" \
+        src/vieneu/_v3_turbo_engine/inference_v3_turbo.py \
+    && grep -q "revision=\"${MOSS_REVISION}\"" src/vieneu/_v3_turbo_engine/inference_v3_turbo.py
+USER app
+EXPOSE 7860
+CMD ["python", "apps/gradio_main.py"]
