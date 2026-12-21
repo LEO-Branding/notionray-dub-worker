@@ -1,6 +1,56 @@
 # notionray-dub-worker
 
-The optional dubbing worker for [NotionRay](https://github.com/LEO-Branding/notionray). NotionRay never runs dubbing itself: this separate process polls its task queue, produces subtitles and dubbed voice tracks for YouTube videos, and posts the results back. The HTTP contract it follows is `docs/dubbing-worker.md` in the NotionRay repository. Licensed under AGPL-3.0 (see `LICENSE`).
+**Watch any English YouTube video in Vietnamese.** Paste a link into [NotionRay](https://github.com/LEO-Branding/notionray), get sentence-level bilingual subtitles in seconds and a dubbed Vietnamese voice track about a minute later, synced to the original video.
+
+![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Node 22](https://img.shields.io/badge/node-22-339933) ![Docker](https://img.shields.io/badge/run-docker%20compose-2496ED)
+
+Measured on a 7-minute talk with auto-generated captions (OpenAI `gpt-4.1-mini` + `tts-1`):
+
+| Step | Time | Cost (estimate) |
+| --- | --- | --- |
+| Subtitles, English → Vietnamese | 28 s | about $0.008 |
+| Dubbed voice track | 60 s | about $0.11 |
+| Dubbed voice track with your own local voice | depends on your GPU | $0 |
+
+## Why it is different
+
+- **It sounds in time, not just translated.** Every line gets a syllable budget from its time slot before translation, so the Vietnamese fits where the English was. What still overflows is solved from both sides: the voice speeds up a little and the video slows down a little.
+- **You listen while it works.** The first 30 seconds are playable almost at once; the rest arrives chunk by chunk.
+- **Your voice, your machine.** Clone a voice from a 3–8 second clip on a local page and dub with it for free on your own GPU ([VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS)). No GPU? OpenAI voices work out of the box.
+- **Pick your translator.** OpenAI, DeepSeek or Anthropic, one line in `.env`.
+- **Pay once per sentence.** Captions, translations and audio clips are cached, so a re-run or a second voice costs only what changed.
+- **Clean audio.** Each clip is trimmed, loudness-normalised to -16 LUFS and limited, so lines do not jump between loud and quiet.
+- **Self-hosted end to end.** One `docker compose up`; your keys stay in your `.env`.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[YouTube link] -->|yt-dlp captions| B[Merge into sentences]
+  B -->|LLM translation with a syllable budget| C[Subtitle table on the page]
+  C -->|TTS per line| D[Fit to time, clean loudness]
+  D -->|audio files + manifest| E[Dubbed playback in NotionRay]
+```
+
+NotionRay never runs dubbing itself. This worker polls its task queue, does the heavy work and posts the result back over the HTTP contract in NotionRay's `docs/dubbing-worker.md`.
+
+## Quick start
+
+You need a running NotionRay server with dubbing switched on (`NOTIONRAY_DUBBING=1` on the server, `VITE_NOTIONRAY_DUBBING=1` in the client build) and Docker.
+
+```sh
+git clone https://github.com/LEO-Branding/notionray-dub-worker
+cd notionray-dub-worker
+cp .env.example .env            # set NOTION_URL, NOTION_KEY (an admin key) and OPENAI_API_KEY
+docker compose up -d --build dub-worker
+docker logs -f dub-worker
+```
+
+Then add a YouTube video to a NotionRay page and ask for subtitles or a dub. To add free local voices on an NVIDIA GPU, run `docker compose up -d --build` (it also starts the `vieneu` service) and open the clone page at `http://127.0.0.1:8790`.
+
+Only dub videos you have the right to use, and only clone voices you have permission to clone.
+
+Everything below is the full reference.
 
 ## What it does
 
@@ -129,7 +179,8 @@ Smoke test after a deploy (reads the key from the container, prints the `.m4a` d
 ### Docker Compose
 
 ```sh
-docker compose up -d --build   # build the image from the checkout, (re)start container `dub-worker`
+docker compose up -d --build dub-worker   # worker only (no GPU needed)
+docker compose up -d --build              # worker + local VieNeu voices (NVIDIA GPU)
 docker logs -f dub-worker      # logs / stop / start with plain docker
 ```
 
